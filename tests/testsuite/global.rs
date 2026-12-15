@@ -89,8 +89,10 @@ impl Lab {
         command
             .env("HOME", &self.home)
             .env("XDG_STATE_HOME", self.home.join(".local/state"))
+            .env("XDG_CONFIG_HOME", self.home.join(".config"))
             .env("CLAUDE_CONFIG_DIR", self.home.join(".claude"))
             .env("CODEX_HOME", self.home.join(".codex"))
+            .env_remove("OPENCODE_CONFIG_DIR")
             .env_remove("JUSTLESS_TEST_AGY_CONFIG_DIR")
             .env_remove("JUSTLESS_TEST_AGY_HOME")
             .env_remove("JUSTLESS_TEST_CURSOR_CONFIG_DIR")
@@ -1853,7 +1855,10 @@ fn global_setup_finds_gemini_cli_apart_from_antigravity_cli_in_the_gemini_folder
     let empty = Lab::new();
     let output = empty.output(&empty.base, &["init", "--global"], None, &[]);
     assert!(!output.status.success());
-    has(&text(&output.stderr), "--agent cursor or --agent gemini");
+    has(
+        &text(&output.stderr),
+        "--agent cursor, --agent gemini or --agent opencode",
+    );
     // Named there, both clients get ~/.gemini from setup, and removal takes the
     // files and the folders it created back.
     let both = words("init --global --agent agy --agent gemini");
@@ -2205,5 +2210,156 @@ fn doctor_does_not_block_on_project_state_or_registry_fifos() {
             panic!("doctor blocked on a named pipe in project state or registry");
         }
         std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn global_opencode_plugin_serves_projects_once_and_removes_cleanly() {
+    let lab = Lab::new();
+    let plain = lab.project("plain", "");
+    let opted = lab.project("opted", "global_hooks = false\n");
+    let local = lab.project("local", "");
+    let unmarked = lab.base.join("unmarked");
+    fs::create_dir_all(&unmarked).unwrap();
+
+    // Project-local OpenCode plugin in `local`.
+    lab.run(&local, &words("init --hooks --agent opencode"));
+    let local_plugin = local.join(".opencode/plugins/justless.js");
+    assert!(local_plugin.is_file());
+    let local_text = fs::read_to_string(&local_plugin).unwrap();
+    assert!(local_text.contains("const GLOBAL = false;"));
+
+    // Dry-run previews the global plugin without creating it.
+    let global_plugin = lab.home.join(".config/opencode/plugins/justless.js");
+    let preview = lab.run(
+        &lab.base,
+        &words("init --global --dry-run --agent opencode"),
+    );
+    has(&preview, "[create]");
+    has(&preview, "plugins/justless.js");
+    assert!(!global_plugin.exists());
+
+    // Installing global OpenCode plugin writes `~/.config/opencode/plugins/justless.js`.
+    let installed = lab.run(&lab.base, &words("init --global --agent opencode"));
+    has(&installed, "Updated");
+    assert!(global_plugin.is_file());
+    let global_text = fs::read_to_string(&global_plugin).unwrap();
+    assert!(global_text.starts_with("// Managed by Justless. OpenCode global plugin."));
+    assert!(global_text.contains("const GLOBAL = true;"));
+
+    // Running again is a no-op.
+    let again = lab.run(&lab.base, &words("init --global --agent opencode"));
+    has(&again, "already has the global OpenCode hooks");
+
+    // `hook-opencode check --global` serves marked projects, skips home, unmarked,
+    // opted-out projects, and projects that already have a local OpenCode plugin.
+    let parse = |raw: String| serde_json::from_str::<Value>(&raw).unwrap();
+    assert_eq!(
+        parse(lab.hook(
+            &lab.base,
+            &["hook-opencode", "check", "--global"],
+            &json!({"cwd": plain}),
+            &[],
+        )),
+        json!({"active": true})
+    );
+    for skipped in [&lab.home, &unmarked, &opted, &local] {
+        assert_eq!(
+            parse(lab.hook(
+                &lab.base,
+                &["hook-opencode", "check", "--global"],
+                &json!({"cwd": skipped}),
+                &[],
+            )),
+            json!({}),
+            "expected global OpenCode hook to skip {}",
+            skipped.display()
+        );
+    }
+
+    // `doctor` reports the global OpenCode plugin serving `plain`.
+    let report = String::from_utf8(lab.output(&plain, &["doctor"], None, &[]).stdout).unwrap();
+    has(&report, "Global hooks for OpenCode: plugin in");
+    has(&report, "The global OpenCode hooks serve this project");
+
+    // Removing deletes the global plugin and empty directories setup created.
+    let removed = lab.run(&lab.base, &words("init --remove --global --agent opencode"));
+    has(&removed, "Removed the global Justless hooks:");
+    assert!(!global_plugin.exists());
+    assert!(!lab.home.join(".config/opencode/plugins").exists());
+
+    // A user-authored plugin is never overwritten or deleted, and `doctor` flags
+    // it with a manual fix even when its body does not mention `justless`.
+    fs::create_dir_all(global_plugin.parent().unwrap()).unwrap();
+    fs::write(
+        &global_plugin,
+        "// custom plugin\nexport default { id: 'mine', setup() {} };\n",
+    )
+    .unwrap();
+    let custom_report =
+        String::from_utf8(lab.output(&plain, &["doctor"], None, &[]).stdout).unwrap();
+    has(
+        &custom_report,
+        "Global hooks for OpenCode: setup cannot read or update ",
+    );
+    has(&custom_report, "Move or remove the custom plugin at");
+    lacks(
+        &custom_report,
+        "The global OpenCode hooks serve this project",
+    );
+    let refused = lab.output(
+        &lab.base,
+        &words("init --global --agent opencode"),
+        None,
+        &[],
+    );
+    assert!(!refused.status.success());
+    has(&text(&refused.stderr), "existing plugin at");
+    let remove_custom = lab.run(&lab.base, &words("init --remove --global --agent opencode"));
+    has(&remove_custom, "No global Justless hooks to remove.");
+    assert!(global_plugin.is_file());
+
+    // A managed project plugin copied into the global path is reported with a fix
+    // command, and an outdated global plugin is reported as stale.
+    fs::write(&global_plugin, &local_text).unwrap();
+    let plain_report =
+        String::from_utf8(lab.output(&plain, &["doctor"], None, &[]).stdout).unwrap();
+    has(
+        &plain_report,
+        "is a project plugin rather than the global one",
+    );
+    has(&plain_report, "justless init --global --agent opencode");
+    fs::write(
+        &global_plugin,
+        format!("{global_text}\n// older version marker\n"),
+    )
+    .unwrap();
+    let stale_report =
+        String::from_utf8(lab.output(&plain, &["doctor"], None, &[]).stdout).unwrap();
+    has(&stale_report, "is from another version of Justless");
+    has(&stale_report, "justless init --global --agent opencode");
+
+    // A symlinked global plugin is refused by setup, so `doctor` flags it with a
+    // manual fix rather than claiming it is ready or fixable by `init --global`.
+    #[cfg(unix)]
+    {
+        fs::remove_file(&global_plugin).unwrap();
+        let target = lab.base.join("linked-opencode.js");
+        fs::write(&target, &global_text).unwrap();
+        std::os::unix::fs::symlink(&target, &global_plugin).unwrap();
+        let link_report =
+            String::from_utf8(lab.output(&plain, &["doctor"], None, &[]).stdout).unwrap();
+        has(
+            &link_report,
+            "Global hooks for OpenCode: setup cannot read or update ",
+        );
+        has(&link_report, "Replace the link at");
+        let link_refused = lab.output(
+            &lab.base,
+            &words("init --global --agent opencode"),
+            None,
+            &[],
+        );
+        assert!(!link_refused.status.success());
     }
 }
