@@ -1,11 +1,13 @@
 //! `justless init --global`: opt-in user-level hooks for Claude Code, Codex,
-//! Antigravity CLI, Cursor and Gemini CLI.
+//! Antigravity CLI, Cursor, Gemini CLI and OpenCode.
 //!
-//! Setup merges the same hooks `init --hooks` writes into the user's own hook file,
+//! Setup writes the same hooks `init --hooks` writes into the user's own hook file:
 //! `settings.json` in `CLAUDE_CONFIG_DIR` or `~/.claude`, `hooks.json` in
 //! `CODEX_HOME` or `~/.codex`, `hooks.json` in `~/.gemini/config`, `hooks.json` in
-//! `~/.cursor`, and `settings.json` in `$GEMINI_CLI_HOME/.gemini` or `~/.gemini`, with every
-//! other key kept. Each handler runs `justless hook-CLIENT MODE --global`, which
+//! `~/.cursor`, `settings.json` in `$GEMINI_CLI_HOME/.gemini` or `~/.gemini`, and
+//! `plugins/justless.js` in `OPENCODE_CONFIG_DIR`, `$XDG_CONFIG_HOME/opencode` or
+//! `~/.config/opencode`, with every other key kept. Each handler runs
+//! `justless hook-CLIENT MODE --global`, which
 //! finds the project per call from the folder the hook input names (see
 //! `agents::hook_cwd`) and answers with the client's no-op when there is none to
 //! serve: outside a marked project, in the home directory or a client's config
@@ -737,20 +739,19 @@ pub fn installed() -> Vec<Installed> {
             broken,
         };
         if agent == Agent::OpenCode {
+            let merged = agents::merge_hooks(&file, agent, SUFFIX);
+            let broken = merged.as_ref().err().map(|error| format!("{error:#}"));
+            if text.is_empty() && broken.is_none() {
+                continue;
+            }
             if text.starts_with("// Managed by Justless.") {
                 let is_global = text.contains("const GLOBAL = true;");
-                let expected = agents::opencode_plugin(true);
                 let global = usize::from(is_global);
                 let plain = usize::from(!is_global);
-                let incomplete = is_global && text != expected;
-                found.push(entry(global, plain, incomplete, None));
-            } else if text.contains("justless") {
-                found.push(entry(
-                    0,
-                    0,
-                    false,
-                    Some("existing plugin is not managed by Justless".into()),
-                ));
+                let incomplete = is_global && merged.as_ref().is_ok_and(Option::is_some);
+                found.push(entry(global, plain, incomplete, broken));
+            } else {
+                found.push(entry(0, 0, false, broken));
             }
             continue;
         }

@@ -3110,9 +3110,15 @@ fn global_checks(project: Option<&Workspace>) -> Vec<Check> {
         // Setup stops on a file it cannot read or update, so the fix starts by hand.
         if let Some(problem) = &hooks.broken {
             let fix = if is_opencode {
-                format!(
-                    "Move or remove the custom plugin at {file}, then run `justless init --global --agent {name}`"
-                )
+                if problem.contains("regular file") {
+                    format!(
+                        "Replace the link at {file} with a regular file or remove it, then run `justless init --global --agent {name}`"
+                    )
+                } else {
+                    format!(
+                        "Move or remove the custom plugin at {file}, then run `justless init --global --agent {name}`"
+                    )
+                }
             } else {
                 format!(
                     "Fix what stops setup in {file}, which it reads as a regular file of plain JSON without comments or trailing commas, then run `justless init --global --agent {name}`"
@@ -3152,12 +3158,16 @@ fn global_checks(project: Option<&Workspace>) -> Vec<Check> {
         }
         if hooks.plain > 0 {
             if is_opencode {
-                checks.push(
-                    Check::warn(format!(
-                        "{file} is a project plugin rather than the global one"
+                let check = Check::warn(format!(
+                    "{file} is a project plugin rather than the global one"
+                ));
+                checks.push(if hooks.broken.is_some() {
+                    check.manual_fix(format!(
+                        "Replace {file} with a regular file or remove it, then run `justless init --global --agent {name}`"
                     ))
-                    .cmd_fix(format!("justless init --global --agent {name}")),
-                );
+                } else {
+                    check.cmd_fix(format!("justless init --global --agent {name}"))
+                });
             } else {
                 let both = if hooks.global > 0 {
                     " as well as the global ones, so a command can be handled twice"

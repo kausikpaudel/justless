@@ -3,7 +3,8 @@
 //! Keeps shell parsing, read unwrapping, search compaction and observation
 //! masking inside the Rust binary so the OpenCode plugin file stays a thin shim.
 
-use std::path::{Path, PathBuf};
+use std::borrow::Cow;
+use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -98,7 +99,7 @@ fn after_tool(ws: &Workspace, input: &Value) -> Option<Value> {
     let session_id = input["session_id"].as_str().filter(|s| !s.is_empty());
 
     let next = match tool.as_str() {
-        "bash" | "shell" => after_bash(ws, cwd, args, output, session_id),
+        "bash" | "shell" => after_bash(ws, cwd, args, output, metadata, structured, session_id),
         "read" => after_read(ws, cwd, args, output, metadata, structured, session_id),
         "grep" | "glob" => after_search(ws, cwd, &tool, args, output, metadata, session_id),
         _ => None,
@@ -111,12 +112,30 @@ fn after_bash(
     cwd: &Path,
     args: &Value,
     output: &str,
+    metadata: &Value,
+    structured: &Value,
     session_id: Option<&str>,
 ) -> Option<String> {
+    if has_tool_error(metadata)
+        || metadata["status"].as_str() == Some("running")
+        || structured["exitCode"]
+            .as_i64()
+            .is_some_and(|code| code != 0)
+        || !structured["shellID"].is_null()
+        || structured["truncated"] == Value::Bool(true)
+    {
+        return None;
+    }
     let command = args["command"].as_str()?;
     if runs_configured_justless(command) {
         return None;
     }
+    let bash_cwd = args["workdir"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|dir| resolve_path(cwd, dir))
+        .unwrap_or_else(|| cwd.to_path_buf());
     let mut payload = json!({
         "hook_event_name": "PostToolUse",
         "tool_name": "Bash",
@@ -127,7 +146,7 @@ fn after_bash(
             "interrupted": false,
             "isImage": false,
         },
-        "cwd": cwd.display().to_string(),
+        "cwd": bash_cwd.display().to_string(),
     });
     if let Some(id) = session_id {
         payload["session_id"] = json!(id);
@@ -148,14 +167,58 @@ fn runs_configured_justless(command: &str) -> bool {
         return false;
     };
     let configured = bin.rsplit(['/', '\\']).next().unwrap_or(&bin);
-    if configured.is_empty() || configured == "justless" || configured == "justless.exe" {
+    if configured.is_empty()
+        || configured == "justless"
+        || configured.eq_ignore_ascii_case("justless.exe")
+    {
         return false;
     }
     shlex::split(command).is_some_and(|words| {
-        words
-            .iter()
-            .any(|word| word.rsplit(['/', '\\']).next() == Some(configured))
+        words.iter().any(|word| {
+            word.split([';', '|', '&', '\n']).any(|piece| {
+                let piece = piece.trim_matches(|c| matches!(c, '(' | ')' | '{' | '}'));
+                piece.rsplit(['/', '\\']).next() == Some(configured)
+            })
+        })
     })
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !out.has_root() {
+                    out.push(component);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Resolve `raw` against `cwd` while normalizing `.`/`..` and canonicalizing
+/// `cwd` (e.g. macOS `/tmp` -> `/private/tmp`), without resolving symlinks
+/// inside the workspace so `Workspace::source_path` still rejects them.
+fn resolve_path(cwd: &Path, raw: &str) -> PathBuf {
+    let cwd_norm = normalize_lexical(cwd);
+    let cwd_canon = cwd.canonicalize().ok();
+    let candidate = Path::new(raw);
+    if candidate.is_absolute() {
+        let norm = normalize_lexical(candidate);
+        if let Some(canon) = &cwd_canon
+            && let Ok(rest) = norm.strip_prefix(&cwd_norm)
+        {
+            return canon.join(rest);
+        }
+        return norm;
+    }
+    let base = cwd_canon.as_deref().unwrap_or(&cwd_norm);
+    normalize_lexical(&base.join(candidate))
 }
 
 struct ReadExtract {
@@ -202,7 +265,12 @@ fn extract_v1_read(raw: &str) -> Option<(String, u64, Option<u64>)> {
     Some((body, num_lines, footer_total))
 }
 
-fn extract_v2_read(file_path: &Path, args: &Value, structured: &Value) -> Option<ReadExtract> {
+fn extract_v2_read(
+    ws: &Workspace,
+    file_path: &Path,
+    args: &Value,
+    structured: &Value,
+) -> Option<ReadExtract> {
     if structured["type"] != "text" {
         return None;
     }
@@ -225,16 +293,32 @@ fn extract_v2_read(file_path: &Path, args: &Value, structured: &Value) -> Option
             total_lines: num_lines,
         });
     }
-    let num_lines = content.split('\n').count() as u64;
+    let normalized = if content.contains("\r\n") {
+        Cow::Owned(content.replace("\r\n", "\n"))
+    } else {
+        Cow::Borrowed(content)
+    };
+    let mut body = normalized.as_ref();
+    let mut num_lines = body.bytes().filter(|&b| b == b'\n').count() as u64 + 1;
+    if let Some(limit) = parse_u64(&args["limit"])
+        && num_lines == limit.saturating_add(1)
+        && let Some(stripped) = body.strip_suffix('\n')
+    {
+        body = stripped;
+        num_lines = limit;
+    }
     if num_lines <= 150 {
         return None;
     }
-    let start_line = structured["offset"].as_u64().unwrap_or(1);
+    // Windowed outlines only apply to regular files inside the workspace; check
+    // before reading so outside paths and symlinks are never opened here.
+    ws.relative_file(file_path)?;
+    let start_line = parse_u64(&structured["offset"]).unwrap_or(1);
     let total_lines = crate::global::read_regular_file(file_path)
         .ok()
-        .map(|text| text.replace("\r\n", "\n").split('\n').count() as u64)?;
+        .map(|text| text.bytes().filter(|&b| b == b'\n').count() as u64 + 1)?;
     Some(ReadExtract {
-        content: content.to_owned(),
+        content: body.to_owned(),
         start_line,
         num_lines,
         total_lines,
@@ -259,7 +343,9 @@ fn after_read(
         // OpenCode v2 sets `metadata.truncated = true` whenever `output.next` is
         // present, including explicit windowed reads; `extract_v2_read` gates
         // unbounded truncated reads via `structured["next"]`.
-        if metadata["error"].as_bool() == Some(true) || metadata["isError"].as_bool() == Some(true)
+        if truthy(&metadata["error"])
+            || truthy(&metadata["isError"])
+            || metadata["exit"].as_i64().is_some_and(|code| code != 0)
         {
             return None;
         }
@@ -277,14 +363,10 @@ fn after_read(
     if raw_path.is_empty() {
         return None;
     }
-    let file_path = if Path::new(raw_path).is_absolute() {
-        PathBuf::from(raw_path)
-    } else {
-        cwd.join(raw_path)
-    };
+    let file_path = resolve_path(cwd, raw_path);
 
     let extracted = if structured.is_object() {
-        extract_v2_read(&file_path, args, structured)?
+        extract_v2_read(ws, &file_path, args, structured)?
     } else {
         let (content, num_lines, footer_total) = extract_v1_read(output)?;
         if num_lines == 0 {
@@ -625,5 +707,221 @@ mod tests {
         let mut held = payload;
         held["model"] = json!("anthropic/claude-opus-5-5");
         assert_eq!(hook(&ws, "mask", &held), json!({}));
+    }
+
+    #[test]
+    fn read_normalizes_paths_handles_v2_windows_and_guards_errors_and_symlinks() {
+        let (_dir, ws) = test_ws();
+        // 20 multi-line functions (720 lines total) so both whole-file and
+        // ranged outlines fit well within the context budget.
+        let mut src = String::new();
+        for i in 0..20 {
+            let _ = writeln!(src, "pub fn helper_{i:03}(mut x: u64) -> u64 {{");
+            for step in 0..34 {
+                let _ = writeln!(src, "    x = x.wrapping_add({step} + {i});");
+            }
+            let _ = writeln!(src, "    x\n}}");
+        }
+        let file = ws.root.join("src/big.rs");
+        fs::write(&file, &src).unwrap();
+        let rendered = format!("Read file src/big.rs, lines 1-720\n{src}");
+
+        // `./src/big.rs` and `src/../src/big.rs` resolve cleanly to workspace files.
+        for path in ["./src/big.rs", "src/../src/big.rs"] {
+            let reply = hook(
+                &ws,
+                "after-tool",
+                &json!({
+                    "cwd": ws.root,
+                    "tool": "read",
+                    "input": { "path": path },
+                    "output": rendered,
+                    "metadata": { "truncated": false },
+                    "structured_output": { "type": "text", "offset": 1, "content": src },
+                }),
+            );
+            let outlined = reply["output"]
+                .as_str()
+                .unwrap_or_else(|| panic!("expected outline for {path}: {reply}"));
+            assert!(outlined.contains("helper_000"), "{outlined}");
+        }
+
+        // Windowed v2 read (`offset` + `limit`) outlines both without and with a
+        // trailing newline pushing `split('\n')` to `limit + 1`.
+        let window_no_trailing: String = src.lines().take(700).collect::<Vec<_>>().join("\n");
+        let window_with_trailing = format!("{window_no_trailing}\n");
+        for window_content in [&window_no_trailing, &window_with_trailing] {
+            let window_reply = hook(
+                &ws,
+                "after-tool",
+                &json!({
+                    "cwd": ws.root,
+                    "tool": "read",
+                    "input": { "path": "src/big.rs", "offset": 1, "limit": 700 },
+                    "output": rendered,
+                    "metadata": { "truncated": true },
+                    "structured_output": {
+                        "type": "text",
+                        "offset": 1,
+                        "next": 701,
+                        "content": window_content,
+                    },
+                }),
+            );
+            let window_out = window_reply["output"]
+                .as_str()
+                .expect("expected windowed v2 read outline");
+            assert!(window_out.contains("helper_000"), "{window_out}");
+        }
+
+        // Non-boolean `metadata.error` in v2 prevents outlining.
+        let err_reply = hook(
+            &ws,
+            "after-tool",
+            &json!({
+                "cwd": ws.root,
+                "tool": "read",
+                "input": { "path": "src/big.rs" },
+                "output": rendered,
+                "metadata": { "error": "permission denied" },
+                "structured_output": { "type": "text", "offset": 1, "content": src },
+            }),
+        );
+        assert_eq!(err_reply, json!({}));
+
+        // Windowed v2 read outside the workspace is rejected without outlining.
+        let outside_dir = TempDir::new().unwrap();
+        let outside_file = outside_dir.path().join("outside.rs");
+        fs::write(&outside_file, &src).unwrap();
+        let outside_window = hook(
+            &ws,
+            "after-tool",
+            &json!({
+                "cwd": ws.root,
+                "tool": "read",
+                "input": { "path": outside_file, "offset": 1, "limit": 700 },
+                "output": rendered,
+                "metadata": { "truncated": false },
+                "structured_output": { "type": "text", "offset": 1, "content": src },
+            }),
+        );
+        assert_eq!(outside_window, json!({}));
+
+        // A non-canonical `cwd` (symlinked parent) still outlines real workspace
+        // files, while a symlinked file inside the workspace stays rejected.
+        #[cfg(unix)]
+        {
+            let link_dir = TempDir::new().unwrap();
+            let linked_cwd = link_dir.path().join("ws-link");
+            std::os::unix::fs::symlink(&ws.root, &linked_cwd).unwrap();
+            let via_linked_cwd = hook(
+                &ws,
+                "after-tool",
+                &json!({
+                    "cwd": linked_cwd,
+                    "tool": "read",
+                    "input": { "path": "./src/big.rs" },
+                    "output": rendered,
+                    "metadata": { "truncated": false },
+                    "structured_output": { "type": "text", "offset": 1, "content": src },
+                }),
+            );
+            assert!(
+                via_linked_cwd["output"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("helper_000")),
+                "{via_linked_cwd}"
+            );
+
+            let linked_file = ws.root.join("src/link.rs");
+            std::os::unix::fs::symlink(&file, &linked_file).unwrap();
+            let via_linked_file = hook(
+                &ws,
+                "after-tool",
+                &json!({
+                    "cwd": ws.root,
+                    "tool": "read",
+                    "input": { "path": "src/link.rs" },
+                    "output": rendered,
+                    "metadata": { "truncated": false },
+                    "structured_output": { "type": "text", "offset": 1, "content": src },
+                }),
+            );
+            assert_eq!(via_linked_file, json!({}));
+        }
+    }
+
+    #[test]
+    fn after_bash_rejects_failed_running_or_truncated_metadata_and_honors_workdir() {
+        let (_dir, ws) = test_ws();
+        fs::create_dir_all(ws.root.join("sub")).unwrap();
+        let mut matches = String::new();
+        for i in 1..=250 {
+            let _ = writeln!(
+                matches,
+                "src/big.rs:{i}:pub fn helper_{i:03}(x: u64) -> u64 {{ x + {i} }}"
+            );
+        }
+
+        for (metadata, structured) in [
+            (json!({ "exit": 1 }), json!(null)),
+            (json!({ "error": "failed" }), json!(null)),
+            (json!({ "status": "running" }), json!(null)),
+            (json!({}), json!({ "exitCode": 2 })),
+            (json!({}), json!({ "exitCode": 0, "shellID": "bg-1" })),
+            (json!({}), json!({ "exitCode": 0, "truncated": true })),
+        ] {
+            let reply = hook(
+                &ws,
+                "after-tool",
+                &json!({
+                    "cwd": ws.root,
+                    "tool": "shell",
+                    "input": { "command": "rg -n helper src" },
+                    "output": matches,
+                    "metadata": metadata,
+                    "structured_output": structured,
+                }),
+            );
+            assert_eq!(
+                reply,
+                json!({}),
+                "metadata={metadata} structured={structured}"
+            );
+        }
+
+        // `workdir` inside workspace compacts normally, while outside workspace passes through.
+        let in_sub = hook(
+            &ws,
+            "after-tool",
+            &json!({
+                "cwd": ws.root,
+                "tool": "shell",
+                "input": { "command": "rg -n helper .", "workdir": "sub" },
+                "output": matches,
+                "metadata": { "exit": 0 },
+                "structured_output": { "exitCode": 0, "truncated": false },
+            }),
+        );
+        assert!(
+            in_sub["output"]
+                .as_str()
+                .is_some_and(|s| s.contains("[justless run-")),
+            "{in_sub}"
+        );
+        let outside = TempDir::new().unwrap();
+        let out_of_ws = hook(
+            &ws,
+            "after-tool",
+            &json!({
+                "cwd": ws.root,
+                "tool": "shell",
+                "input": { "command": "rg -n helper .", "workdir": outside.path() },
+                "output": matches,
+                "metadata": { "exit": 0 },
+                "structured_output": { "exitCode": 0, "truncated": false },
+            }),
+        );
+        assert_eq!(out_of_ws, json!({}));
     }
 }

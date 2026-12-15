@@ -25,7 +25,17 @@ function disabled() {
   return Boolean(value) && value !== "0";
 }
 
+const TARGET_TOOLS = new Set([
+  "read", "read_file", "view_file",
+  "bash", "run_command", "exec_command", "shell", "sh", "terminal",
+  "grep", "grep_search", "ripgrep", "rg",
+  "glob", "find_by_name", "list_files",
+]);
+
 function callHook(directory, mode, payload, timeout = 10_000) {
+  let body;
+  try { body = JSON.stringify(payload); }
+  catch { return Promise.resolve(); }
   const args = GLOBAL ? ["hook-opencode", mode, "--global"] : ["hook-opencode", mode];
   return new Promise((resolve) => {
     const child = execFile(binary(), args, {
@@ -35,8 +45,8 @@ function callHook(directory, mode, payload, timeout = 10_000) {
       try { resolve(JSON.parse(stdout)); }
       catch { resolve(); }
     });
-    child.stdin.on("error", () => resolve());
-    child.stdin.end(JSON.stringify(payload));
+    child.stdin?.on("error", () => resolve());
+    child.stdin?.end(body);
   });
 }
 
@@ -119,7 +129,8 @@ async function createV1({ directory }) {
       try {
         if (disabled() || typeof output?.output !== "string" || !output.output) return;
         const tool = String(input?.tool ?? "").toLowerCase();
-        if (tool === "bash" && (typeof input?.args?.command !== "string" || output.metadata?.exit !== 0)) {
+        if ((tool === "bash" || tool === "shell")
+            && (typeof input?.args?.command !== "string" || output.metadata?.exit !== 0)) {
           return;
         }
         const next = await compactTool(directory, {
@@ -133,46 +144,48 @@ async function createV1({ directory }) {
       } catch {}
     },
     "experimental.chat.messages.transform": async (_input, { messages }) => {
-      if (disabled()) return;
-      const model = selectedModelV1(messages);
-      if (!model) return;
-      const locs = [];
-      for (const [i, message] of (messages ?? []).entries()) {
-        if (message?.info?.role !== "assistant") continue;
-        for (const [j, part] of (message.parts ?? []).entries()) {
-          if (part?.type === "tool" && ["completed", "error"].includes(part.state?.status)) {
-            locs.push({ i, j, part });
+      try {
+        if (disabled()) return;
+        const model = selectedModelV1(messages);
+        if (!model) return;
+        const locs = [];
+        for (const [i, message] of (messages ?? []).entries()) {
+          if (message?.info?.role !== "assistant") continue;
+          for (const [j, part] of (message.parts ?? []).entries()) {
+            if (part?.type === "tool" && ["completed", "error"].includes(part.state?.status)) {
+              locs.push({ i, j, part });
+            }
           }
         }
-      }
-      const entries = locs.map(({ part }) => {
-        const retirable = part.state.status === "completed"
-          && !part.state.attachments?.length
-          && typeof part.state.output === "string"
-          && !part.state.output.startsWith("[justless recall ");
-        return { retirable, text: retirable ? part.state.output : "", tool: String(part.tool ?? "").toLowerCase() };
-      });
-      if (!shouldMask(entries)) return;
-      const parts = locs.map(({ part }, k) => {
-        const { retirable, text } = entries[k];
-        const state = { status: part.state.status, output: text };
-        if (retirable && part.state.input !== undefined) state.input = part.state.input;
-        if (!retirable && part.state.attachments?.length) state.attachments = [true];
-        return { type: "tool", callID: part.callID, tool: part.tool, state };
-      });
-      const reply = await callHook(
-        directory, "mask", { cwd: directory, model, messages: [{ info: { role: "assistant" }, parts }] }, 5000,
-      );
-      const masked = reply?.messages?.[0]?.parts;
-      if (!Array.isArray(masked) || masked.length !== locs.length) return;
-      for (const [k, { i, j, part }] of locs.entries()) {
-        if (!entries[k].retirable) continue;
-        const output = masked[k]?.state?.output;
-        if (typeof output !== "string" || output === entries[k].text) continue;
-        const updated = [...messages[i].parts];
-        updated[j] = { ...part, state: { ...part.state, output } };
-        messages[i] = { ...messages[i], parts: updated };
-      }
+        const entries = locs.map(({ part }) => {
+          const retirable = part.state.status === "completed"
+            && !part.state.attachments?.length
+            && typeof part.state.output === "string"
+            && !part.state.output.startsWith("[justless recall ");
+          return { retirable, text: retirable ? part.state.output : "", tool: String(part.tool ?? "").toLowerCase() };
+        });
+        if (!shouldMask(entries)) return;
+        const parts = locs.map(({ part }, k) => {
+          const { retirable, text, tool } = entries[k];
+          const state = { status: part.state.status, output: text };
+          if (retirable && TARGET_TOOLS.has(tool) && part.state.input !== undefined) state.input = part.state.input;
+          if (!retirable && part.state.attachments?.length) state.attachments = [true];
+          return { type: "tool", callID: part.callID, tool: part.tool, state };
+        });
+        const reply = await callHook(
+          directory, "mask", { cwd: directory, model, messages: [{ info: { role: "assistant" }, parts }] }, 5000,
+        );
+        const masked = reply?.messages?.[0]?.parts;
+        if (!Array.isArray(masked) || masked.length !== locs.length) return;
+        for (const [k, { i, j, part }] of locs.entries()) {
+          if (!entries[k].retirable) continue;
+          const output = masked[k]?.state?.output;
+          if (typeof output !== "string" || output === entries[k].text) continue;
+          const updated = [...messages[i].parts];
+          updated[j] = { ...part, state: { ...part.state, output } };
+          messages[i] = { ...messages[i], parts: updated };
+        }
+      } catch {}
     },
   };
   try {
@@ -273,12 +286,16 @@ async function setupV2(ctx) {
       if (!shouldMask(entries)) return;
       const callParts = [];
       const resultParts = locs.map(({ part }, k) => {
-        const { retirable, text, kind } = entries[k];
+        const { retirable, text, kind, tool } = entries[k];
         if (!retirable) {
           return { type: "tool-result", id: part.id, name: part.name, result: { type: "error", value: "" } };
         }
         const call = calls.get(part.id);
-        if (call) callParts.push({ type: "tool-call", id: call.id, name: call.name, input: call.input });
+        if (call) {
+          const entry = { type: "tool-call", id: call.id, name: call.name };
+          if (TARGET_TOOLS.has(tool) && call.input !== undefined) entry.input = call.input;
+          callParts.push(entry);
+        }
         const result = kind === "content"
           ? { type: "content", value: [{ type: "text", text }] }
           : { type: part.result.type, value: text };

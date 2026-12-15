@@ -1273,7 +1273,7 @@ fn outputs(request: &Value) -> Result<Vec<Output>> {
                             _ => (Some(format!("{base}/content/{j}/result/value")), true),
                         },
                         Some("error") => (Some(format!("{base}/content/{j}/result/value")), true),
-                        _ => (None, true),
+                        _ => (Some(format!("{base}/content/{j}/result")), true),
                     };
                     if let Some(path) = path {
                         add(path, &b["id"], &b["name"], protected, None);
@@ -3623,5 +3623,53 @@ mod tests {
         restore_opts.restore = true;
         mask_request(&ws, &mut restored, None, &restore_opts).unwrap();
         assert_eq!(restored, original);
+    }
+
+    #[test]
+    fn opencode_v2_non_string_and_error_variants_count_toward_keep_window_and_stay_protected() {
+        let (_dir, ws) = test_workspace();
+        let old_text = "old tool output line for keep window check\n".repeat(40);
+        let recent_text = "recent tool output line for keep window check\n".repeat(40);
+        let mut req = json!({
+            "messages": [
+                {
+                    "role": "assistant",
+                    "content": [
+                        { "type": "tool-call", "id": "c1", "name": "read", "input": { "path": "a.rs" } },
+                        { "type": "tool-call", "id": "c2", "name": "read", "input": { "path": "b.rs" } },
+                        { "type": "tool-call", "id": "c3", "name": "custom", "input": {} },
+                        { "type": "tool-call", "id": "c4", "name": "custom", "input": {} },
+                    ]
+                },
+                {
+                    "role": "tool",
+                    "content": [
+                        { "type": "tool-result", "id": "c1", "name": "read", "result": { "type": "text", "value": old_text } },
+                        { "type": "tool-result", "id": "c2", "name": "read", "result": { "type": "text", "value": recent_text } },
+                        { "type": "tool-result", "id": "c3", "name": "custom", "result": { "type": "json", "value": { "ok": true, "blob": "x".repeat(2000) } } },
+                        { "type": "tool-result", "id": "c4", "name": "custom", "result": { "type": "error-text", "value": "e".repeat(2000) } },
+                    ]
+                }
+            ]
+        });
+
+        let changed = mask_opencode(&ws, &mut req, Some("openai/gpt-5.5")).unwrap();
+        assert_eq!(changed, 1);
+        let retired = req["messages"][1]["content"][0]["result"]["value"]
+            .as_str()
+            .unwrap();
+        assert!(retired.starts_with("[justless recall "), "{retired}");
+        assert_eq!(
+            req["messages"][1]["content"][1]["result"]["value"],
+            recent_text
+        );
+        assert_eq!(
+            req["messages"][1]["content"][2]["result"]["value"]["ok"],
+            true
+        );
+        assert_eq!(
+            req["messages"][1]["content"][3]["result"]["type"],
+            "error-text"
+        );
     }
 }
